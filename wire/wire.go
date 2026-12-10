@@ -1,6 +1,5 @@
-// Package wire is the PS3 Matching2 agent protocol as the firmware 4.93 vsh speaks it: a 32-byte header, a
-// truncated HMAC-SHA1 MAC and TLV elements. See private protocol notes (private) for the evidence;
-// every layout here was observed on a live client or read from the firmware's own parser.
+// Package wire is the PS3 Matching2 agent protocol: a 32-byte header, a
+// truncated HMAC-SHA1 MAC and TLV elements based on observed console wire traffic.
 package wire
 
 import (

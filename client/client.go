@@ -1,5 +1,5 @@
 // Package client is a headless Matching2 client: it speaks the firmware's wire from the console side, so the agent
-// can be exercised without an emulator. It mirrors what vsh sends (private protocol notes).
+// can be exercised without an emulator. It mirrors observed console requests.
 package client
 
 import (

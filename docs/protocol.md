@@ -1,7 +1,7 @@
 # Protocol: np-matching2
 
 Layouts, framing, MACs and the handshake are in `wire/wire.go` (header comment) and the private research note
-`private protocol notes` sections 3 to 13. Summary of what the agent does:
+Matching2 agent protocol wire notes: summary of what the agent does:
 
 | Command | Connection | Key | Reply |
 | --- | --- | --- | --- |
