@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.32 — 2026-12-15
+
+- Enforce PS3 NAT compatibility (Type 1 Open, Type 2 Moderate, Type 3 Strict, Type 0 Unknown fail-open) in both `SearchRoom` and `JoinRoom` against all existing room members (host and participants), with a same-LAN exception for peers sharing the same public IP and `/24` RFC1918 private subnet when known. Read and validate `el[0x13]` (`1..3`) before `JoinRoom`, and stop dropping NAT type when `0x6e` is omitted.
+- Remove silent `fallback-newest` room selection on room ID miss in `JoinRoom`; return explicit Matching2 server error replies when room lookup or `JoinRoom` fails, and roll back `LeaveRoom` if `newRoomKey` fails in `CreateRoom` or `JoinRoom`.
+- Revoke `m2_room_keys` on `LeaveRoom`, `KickoutRoomMember`, and room connection disconnect; reject non-member callers in `roomMessage` and `getMemberData`; target the specific connection holding `pushRoom` instead of an overwritten per-account connection entry.
+- Deliver `EventMemberLeft` (`CauseKickout` / `CauseMemberDisappeared`) to kicked and reaped members; propagate core/store errors instead of returning `result=0` across `kickout`, `setRoomInternal`, `setExternal`, `0x1202`, `setMemberData`, and `LeaveRoom`; avoid sending `MemberLeft` for the old owner if `pushOwner` fails; heartbeat only live TCP connections and leave the room on room TCP disconnect.
+
 ## v0.2.30
 
 - `GET /internal/bridge/identity?account=<uuid>[&ticket=1&comm=NPWR05636_00]` (bearer NP_BRIDGE_KEY, prds#177): a player's PS3 identity (np link's

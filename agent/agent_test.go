@@ -127,10 +127,10 @@ func TestHandshake(t *testing.T) {
 		t.Fatalf("login: %v", err)
 	}
 
-	// the login keeps the account's room membership alive without any room-server connection
+	// disconnected sessions are NOT kept alive by HeartbeatActive; only accounts with a live plain connection are heartbeated
 	fr.beats = nil
-	if n := a.HeartbeatActive(ctx); n != 1 || len(fr.beats) != 1 || fr.beats[0] != acct {
-		t.Fatalf("heartbeat: %d %v", n, fr.beats)
+	if n := a.HeartbeatActive(ctx); n != 0 || len(fr.beats) != 0 {
+		t.Fatalf("heartbeat before plain connection: %d %v", n, fr.beats)
 	}
 
 	// a fresh plain connection finds the session by its MAC
@@ -142,6 +142,10 @@ func TestHandshake(t *testing.T) {
 	f, err := c.Call(wire.CmdWorldList)
 	if err != nil {
 		t.Fatal(err)
+	}
+	fr.beats = nil
+	if n := a.HeartbeatActive(ctx); n != 1 || len(fr.beats) != 1 || fr.beats[0] != acct {
+		t.Fatalf("heartbeat with live plain connection: %d %v", n, fr.beats)
 	}
 	w := f.Elements()[0x02]
 	if len(w) < 4+4+18 || w[3] != 1 || w[4+4+12] != 0 || w[4+4+13] != 3 {

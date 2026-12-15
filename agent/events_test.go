@@ -15,7 +15,7 @@ import (
 func TestRoomEventsOnlyOnTheRoomConnection(t *testing.T) {
 	a := &Agent{}
 	main, room := &conn{}, &conn{}
-	room.setPushRoom("s1")
+	room.setPushRoom("s1", nil)
 	for _, typ := range []string{"member_joined", "member_left", "session_ended", "session_updated", "member_updated"} {
 		a.pushEvent(context.Background(), main, "host", "PS3Test", RoomEvent{Type: typ, Session: "s1", Subject: "joiner", MemberNo: 3})
 	}

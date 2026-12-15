@@ -17,6 +17,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"openpak/np-common/coreclient"
 	"openpak/np-common/ticket"
 	"openpak/np-matching2/wire"
@@ -105,17 +108,19 @@ type Agent struct {
 	HeartbeatEvery time.Duration
 
 	msgMu    sync.Mutex
-	msgConns map[string]*conn // account -> a plain connection room events/messages can be pushed on
-	connSeq  atomic.Uint64    // conn.id source
+	msgConns map[string]map[*conn]struct{} // account -> live plain connections (main + room connections)
+	connSeq  atomic.Uint64                 // conn.id source
 	// npOpts holds, per account, the 8 NpId option bytes the console itself sent in its login (element 0x0b). A member's NpId must
 	// carry them exactly: firmware handler compares every member with the console's own NpId (sceNpUtilCmpNpId 0x1f79bc, opt[0..4] must
 	// match) and activates signalling toward each one that differs, the owner included when ours differ (research §41).
 	// ponytail: in memory, re-learned on every login; a restart serves the derived realm until the console logs in again.
 	npOpts sync.Map
+	// peerNet holds, per account, the last validated PS3 NAT type (1..3) and IPv4 addresses seen on this agent for NAT gating.
+	peerNet sync.Map
 }
 
-// registerConn remembers a plain logged-in connection as a push target for its account (room messages, §24);
-// unregisterConn drops it when the connection ends.
+// registerConn remembers a plain logged-in connection for its account without overwriting other live connections
+// of the same account (e.g., main agent connection vs per-room type-3 connection); unregisterConn drops it on close.
 func (a *Agent) registerConn(st *conn) {
 	if st.secure || st.sess == nil {
 		return
@@ -123,27 +128,100 @@ func (a *Agent) registerConn(st *conn) {
 	a.msgMu.Lock()
 	defer a.msgMu.Unlock()
 	if a.msgConns == nil {
-		a.msgConns = map[string]*conn{}
+		a.msgConns = map[string]map[*conn]struct{}{}
 	}
-	a.msgConns[st.sess.Account] = st
+	set := a.msgConns[st.sess.Account]
+	if set == nil {
+		set = map[*conn]struct{}{}
+		a.msgConns[st.sess.Account] = set
+	}
+	set[st] = struct{}{}
 }
 
 func (a *Agent) unregisterConn(st *conn) {
 	a.msgMu.Lock()
 	defer a.msgMu.Unlock()
-	for account, c := range a.msgConns {
-		if c == st {
+	for account, set := range a.msgConns {
+		delete(set, st)
+		if len(set) == 0 {
 			delete(a.msgConns, account)
 		}
 	}
 }
 
-// sendToAccount pushes a packet on the account's registered connection, if it has one.
-func (a *Agent) sendToAccount(account string, pkt []byte) bool {
+// sendToRoomMember pushes a room packet on the specific connection carrying pushRoom == room for account.
+func (a *Agent) sendToRoomMember(account, room string, pkt []byte) bool {
+	if account == "" || room == "" {
+		return false
+	}
 	a.msgMu.Lock()
-	c := a.msgConns[account]
+	var target *conn
+	for c := range a.msgConns[account] {
+		if c.carries(room) {
+			target = c
+			break
+		}
+	}
 	a.msgMu.Unlock()
-	return c != nil && c.write(pkt) == nil
+	return target != nil && target.write(pkt) == nil
+}
+
+func (a *Agent) hasRoomConn(account, room string) bool {
+	if account == "" || room == "" {
+		return false
+	}
+	a.msgMu.Lock()
+	defer a.msgMu.Unlock()
+	for c := range a.msgConns[account] {
+		if c.carries(room) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) clearAccountPushRoom(account, room string) {
+	if account == "" || room == "" {
+		return
+	}
+	a.msgMu.Lock()
+	conns := make([]*conn, 0, len(a.msgConns[account]))
+	for c := range a.msgConns[account] {
+		conns = append(conns, c)
+	}
+	a.msgMu.Unlock()
+	for _, c := range conns {
+		if c.carries(room) {
+			c.setPushRoom("", nil)
+		}
+	}
+}
+
+// onDisconnect leaves the room and revokes the room key when the room's own TCP connection drops,
+// so disconnected peers do not linger as ghosts blocking slots or NAT compatibility checks.
+func (a *Agent) onDisconnect(st *conn) {
+	if st.secure || st.sess == nil {
+		return
+	}
+	room := st.clearPushRoom()
+	if room == "" || a.Rooms == nil {
+		return
+	}
+	if a.hasRoomConn(st.sess.Account, room) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.Rooms.LeaveRoom(ctx, room, st.sess.Account); err != nil {
+		a.log().Warn("matching2 disconnect leave failed", "conn", st.id, "account", st.sess.Account, "session", room, "err", err)
+	} else {
+		a.log().Info("matching2 disconnect left room", "conn", st.id, "account", st.sess.Account, "session", room)
+	}
+	if a.Store != nil {
+		if err := a.Store.DeleteRoomKey(ctx, room, st.sess.Account); err != nil {
+			a.log().Warn("matching2 disconnect delete room key", "conn", st.id, "account", st.sess.Account, "session", room, "err", err)
+		}
+	}
 }
 
 // RunHeartbeats keeps the core membership of every logged-in console fresh until ctx ends. A console's room-server connection
@@ -167,36 +245,53 @@ func (a *Agent) RunHeartbeats(ctx context.Context) {
 	}
 }
 
-// HeartbeatActive heartbeats each account with an unexpired login session once and returns how many accounts it touched.
+// HeartbeatActive heartbeats each account with a live TCP connection once and returns how many accounts it touched.
+// Disconnected sessions are never kept alive here so dropped consoles are not held in rooms as ghosts.
 func (a *Agent) HeartbeatActive(ctx context.Context) int {
-	if a.Rooms == nil || a.Store == nil {
+	if a.Rooms == nil {
 		return 0
 	}
-	seen := map[string]bool{}
-	for comm := range a.Titles {
-		sessions, err := a.Store.Active(ctx, comm)
-		if err != nil {
-			a.log().Error("matching2 heartbeat sessions", "err", err)
-			continue
-		}
-		for _, s := range sessions {
-			if !seen[s.Account] {
-				seen[s.Account] = true
-				a.Rooms.Heartbeat(ctx, s.Account)
-			}
+	a.msgMu.Lock()
+	accounts := make([]string, 0, len(a.msgConns))
+	for acct, set := range a.msgConns {
+		if len(set) > 0 {
+			accounts = append(accounts, acct)
 		}
 	}
-	return len(seen)
+	a.msgMu.Unlock()
+	for _, acct := range accounts {
+		a.Rooms.Heartbeat(ctx, acct)
+	}
+	return len(accounts)
 }
 
-// errRoomFull is the result byte of SCE_NP_MATCHING2_SERVER_ERROR_ROOM_FULL (0x80022b19; the reply's result byte is taken as
-// the low byte of the server error, inferred): the closest error the game already shows a player as "could not join".
-const errRoomFull = 0x19
+// Matching2 server error result bytes (low byte of SCE_NP_MATCHING2_SERVER_ERROR_*). Never use 0x0e (NO_SUCH_CONTEXT),
+// which tears down the console's Matching2 server context.
+const (
+	errBadRequest    = 0x01
+	errInternal      = 0x04
+	errForbidden     = 0x0a
+	errNoSuchRoom    = 0x0d
+	errNoSuchMember  = 0x0f
+	errRoomFull      = 0x19 // SCE_NP_MATCHING2_SERVER_ERROR_ROOM_FULL (0x80022b19)
+	errNATMismatch   = 0x1b // SCE_NP_MATCHING2_SERVER_ERROR_NAT_TYPE_MISMATCH (0x80022b1b)
+	errAlreadyJoined = 0x30 // SCE_NP_MATCHING2_SERVER_ERROR_ALREADY_JOINED (0x80022b30)
+)
 
-// errAlreadyJoined is SCE_NP_MATCHING2_SERVER_ERROR_ALREADY_JOINED (0x80022b30): the answer that ends the owner's 0x1203 follow-up. The
-// member is already in the room (its own JoinRoom did it); any non-zero result other than 0x0e (NO_SUCH_CONTEXT, which tears the context
-// down, firmware handler) ends it the same way, so the exact code only matters for the log.
-const errAlreadyJoined = 0x30
+func coreErrCode(err error) byte {
+	switch status.Code(err) {
+	case codes.ResourceExhausted:
+		return errRoomFull
+	case codes.NotFound:
+		return errNoSuchRoom
+	case codes.PermissionDenied, codes.FailedPrecondition:
+		return errForbidden
+	case codes.InvalidArgument:
+		return errBadRequest
+	default:
+		return errInternal
+	}
+}
 
 // networks is the list of networks whose rooms this agent lists: np first, then the cross-network ones.
 func (a *Agent) networks() []string { return append([]string{"np"}, a.CrossNetworks...) }
@@ -270,8 +365,16 @@ type conn struct {
 	// its own type-3 connection (firmware handler, reopened by the 0x2001 done 0x29a8d4, which then sends 0x3200/0x3201 on it) and accepts a 0x32xx
 	// event only on that connection: the MAC key is looked up by the receiving connection (0x2b4bd8 -> 0x29ba04 compares room+0xa08), any
 	// other connection drops it with 0x80022335.
-	pushRoom string
-	owner    uint32 // member number of that room's owner as this console last learned it (create, join reply, OwnerChanged)
+	pushRoom    string
+	pushRoomKey []byte // room key cached for final kickout/destroy push delivery after DB key revocation
+	owner       uint32 // member number of that room's owner as this console last learned it (create, join reply, OwnerChanged)
+}
+
+func (st *conn) remoteAddr() net.Addr {
+	if st == nil || st.w == nil {
+		return nil
+	}
+	return st.w.RemoteAddr()
 }
 
 func (st *conn) write(b []byte) error {
@@ -291,6 +394,7 @@ func (a *Agent) serve(c net.Conn, secure bool) {
 	defer c.Close()
 	st := &conn{id: a.connSeq.Add(1), opened: time.Now(), stop: make(chan struct{}), w: c, secure: secure}
 	defer close(st.stop)
+	defer a.onDisconnect(st)
 	defer a.unregisterConn(st)
 	defer func() {
 		if st.sess != nil && !secure {
@@ -395,7 +499,7 @@ func (a *Agent) handle0(ctx context.Context, st *conn, f *wire.Frame) []byte {
 		// element 0x1d = {u16 server id 1, u8 server status}: Minecraft PS3 requires status 1 (Title.Status), Terraria ignores it.
 		return wire.Reply(t.Pass[:16], f.Cmd, 0, f.ReqID, wire.TLV(0x1d, 0, []byte{0, 1, t.Status}))
 	case wire.CmdLogin:
-		return a.login(ctx, log, t, f, el)
+		return a.login(ctx, log, t, st, f, el)
 	}
 	if f.Cmd == 0x1007 && f.Verify(t.Pass[:16]) {
 		// GetUserInfoList: MAC'd with the passphrase like 0x1001. Elements: 0x0e once per user (online id), 0x05 once per requested
@@ -495,8 +599,13 @@ func (a *Agent) handle0(ctx context.Context, st *conn, f *wire.Frame) []byte {
 			st.room = a.latestRoom(ctx, st.sess.Account)
 		}
 		if a.Rooms != nil && st.room != "" {
-			a.Rooms.SetRoomData(ctx, st.room, st.sess.Account, roomBlob(f))
-			a.storeAttrs(ctx, log, st, f)
+			if err := a.Rooms.SetRoomData(ctx, st.room, st.sess.Account, roomBlob(f)); err != nil {
+				log.Warn("matching2 room data refused", "err", err)
+				return wire.Reply(st.sess.Key, f.Cmd, coreErrCode(err), f.ReqID)
+			}
+			if err := a.storeAttrs(ctx, log, st, f); err != nil {
+				return wire.Reply(st.sess.Key, f.Cmd, coreErrCode(err), f.ReqID)
+			}
 		}
 		return wire.Reply(st.sess.Key, f.Cmd, 0, f.ReqID)
 	}
@@ -542,7 +651,7 @@ func (a *Agent) learnNpID(ctx context.Context, log *slog.Logger, account, online
 	}
 }
 
-func (a *Agent) login(ctx context.Context, log *slog.Logger, t Title, f *wire.Frame, el map[uint16][]byte) []byte {
+func (a *Agent) login(ctx context.Context, log *slog.Logger, t Title, st *conn, f *wire.Frame, el map[uint16][]byte) []byte {
 	if subtle.ConstantTimeCompare(el[0x15], t.Pass) != 1 {
 		log.Info("matching2 login: passphrase mismatch")
 		return nil
@@ -562,6 +671,7 @@ func (a *Agent) login(ctx context.Context, log *slog.Logger, t Title, f *wire.Fr
 	}
 	log.Info("matching2 login", "account", id.AccountID, "session", s.ID)
 	a.learnNpID(ctx, log, id.AccountID, id.OnlineID, el[0x0b])
+	a.recordPeerNet(id.AccountID, extractPeerNet(el, st.remoteAddr()))
 	u32 := make([]byte, 4)
 	binary.BigEndian.PutUint32(u32, uint32(s.ID))
 	life := binary.BigEndian.AppendUint16(nil, uint16(SessionTTL/time.Second))
@@ -608,19 +718,22 @@ func (a *Agent) createRoom(ctx context.Context, log *slog.Logger, t Title, st *c
 	room, err := a.Rooms.CreateRoom(ctx, t.Key, t.compat(), st.sess.Account, maxSlot, roomBlob(f), attrs, bin)
 	if err != nil {
 		log.Error("matching2 create room", "err", err)
-		return nil
+		return wire.Reply(st.sess.Key, f.Cmd, coreErrCode(err), f.ReqID)
 	}
-	st.room = room.ID
-	st.setPushRoom(room.ID)
-	st.setOwner(room.MemberNo)
-	a.keepAlive(st)
-	addr, nat := a.publishEndpoint(ctx, log, room.ID, st.sess.Account, f)
-	tok, err := a.newRoomKey(ctx, room.ID, st.sess)
+	tok, rawKey, err := a.newRoomKey(ctx, room.ID, st.sess)
 	if err != nil {
 		log.Error("matching2 room key", "err", err)
-		return nil
+		if lerr := a.Rooms.LeaveRoom(ctx, room.ID, st.sess.Account); lerr != nil {
+			log.Warn("matching2 create rollback leave failed", "session", room.ID, "err", lerr)
+		}
+		return wire.Reply(st.sess.Key, f.Cmd, errInternal, f.ReqID)
 	}
-	log.Info("matching2 room created", "session", room.ID, "max_slot", maxSlot, "bytes", len(f.Raw), "endpoint", len(addr) == 4,
+	st.room = room.ID
+	st.setPushRoom(room.ID, rawKey)
+	st.setOwner(room.MemberNo)
+	a.keepAlive(st)
+	addr, nat := a.publishEndpoint(ctx, log, room.ID, st.sess.Account, st, f)
+	log.Info("matching2 room created", "session", room.ID, "max_slot", maxSlot, "bytes", len(f.Raw), "endpoint", len(addr) == 4, "nat", nat,
 		"bins", binSizes(attrs), "ints", attrs.Int, "member_bin", len(bin))
 	rd := roomData(attrs, uint16(maxSlot), wire.MemberID(room.MemberNo))
 	if a.NoSigOpt {
@@ -634,8 +747,8 @@ func (a *Agent) createRoom(ctx context.Context, log *slog.Logger, t Title, st *c
 // compatOf is the compatibility group of the searcher: this adapter serves PS3 only, so the group is forced (never taken from the request).
 const compatPS3 = "old-gen-1.2.4"
 
-// searchRooms answers SearchRoom (0x1200/0x120c). The request's filters are not decoded yet (INFERRED: it lists every open room of the group);
-// the reply is the 0x03 container of RoomDataExternal items (layout from the firmware parser, field meanings inferred).
+// searchRooms answers SearchRoom (0x1200/0x120c): lists open rooms of the group, filtering out rooms that are
+// NAT-incompatible with the searching console across all existing room members.
 func (a *Agent) searchRooms(ctx context.Context, log *slog.Logger, t Title, st *conn, f *wire.Frame) []byte {
 	if a.Rooms == nil {
 		return nil
@@ -644,30 +757,43 @@ func (a *Agent) searchRooms(ctx context.Context, log *slog.Logger, t Title, st *
 	rooms, err := a.Rooms.SearchRooms(ctx, t.Key, t.compat(), a.networks(), 20, filters)
 	if err != nil {
 		log.Error("matching2 search", "err", err)
-		return nil
+		return wire.Reply(st.sess.Key, f.Cmd, coreErrCode(err), f.ReqID)
 	}
+	selfNet := extractPeerNet(f.Elements(), st.remoteAddr())
+	a.recordPeerNet(st.sess.Account, selfNet)
+	selfNet = mergePeerNet(selfNet, a.lookupPeerNet(st.sess.Account))
 	items := make([]wire.SearchItem, 0, len(rooms))
 	foreign := 0
+	natFiltered := 0
 	for _, r := range rooms {
+		fetchMembers := len(r.MemberList) == 0 && (selfNet.nat == 2 || selfNet.nat == 3)
+		if !a.roomNATCompatible(ctx, st.sess.Account, selfNet, r, fetchMembers) {
+			natFiltered++
+			continue
+		}
 		if r.Network != "np" {
 			foreign++
 		}
 		items = append(items, wire.SearchItem{RoomID: r.RoomID, MaxSlot: uint16(r.Max), Owner: a.onlineID(ctx, r.Owner), OwnerCountry: a.country(ctx, r.Owner), Attrs: r.Attrs})
 	}
-	log.Info("matching2 search", "rooms", len(items), "cross_network", foreign, "bytes", len(f.Raw), "filters", filters)
+	log.Info("matching2 search", "rooms", len(items), "cross_network", foreign, "nat_filtered", natFiltered, "bytes", len(f.Raw), "filters", filters)
 	return wire.Reply(st.sess.Key, f.Cmd, 0, f.ReqID, wire.SearchRoomReply(items))
 }
 
-// joinRoom answers JoinRoom (0x3201). INFERRED: how the request names the room is not decoded; candidates are u16 elements (0x3e, 0x2e, 0x3d) and an 8-byte 0x3a,
-// matched against the room ids of the open rooms; with no match it falls back to the newest open room (logged), so a one-room test works.
+// joinRoom answers JoinRoom (0x3201): matches the target room by its 64-bit room id (0x3a) or u16 parts (0x3e, 0x2e, 0x3d),
+// checks PS3 NAT compatibility against all existing room members before joining, and returns a proper error reply on failure.
 func (a *Agent) joinRoom(ctx context.Context, log *slog.Logger, t Title, st *conn, f *wire.Frame) []byte {
 	if a.Rooms == nil {
 		return nil
 	}
 	rooms, err := a.Rooms.SearchRooms(ctx, t.Key, t.compat(), a.networks(), 50, nil)
-	if err != nil || len(rooms) == 0 {
-		log.Warn("matching2 join: no room", "err", err)
-		return nil
+	if err != nil {
+		log.Warn("matching2 join: search failed", "err", err)
+		return wire.Reply(st.sess.Key, f.Cmd, coreErrCode(err), f.ReqID)
+	}
+	if len(rooms) == 0 {
+		log.Warn("matching2 join: no room")
+		return wire.Reply(st.sess.Key, f.Cmd, errNoSuchRoom, f.ReqID)
 	}
 	want := map[uint16]bool{}
 	el := f.Elements()
@@ -676,7 +802,8 @@ func (a *Agent) joinRoom(ctx context.Context, log *slog.Logger, t Title, st *con
 			want[binary.BigEndian.Uint16(v)] = true
 		}
 	}
-	pick, how := rooms[0], "fallback-newest"
+	var pick RoomInfo
+	how := ""
 	for _, r := range rooms {
 		if v := el[0x3a]; len(v) == 8 && binary.BigEndian.Uint64(v) == r.RoomID {
 			pick, how = r, "room-id"
@@ -687,11 +814,23 @@ func (a *Agent) joinRoom(ctx context.Context, log *slog.Logger, t Title, st *con
 			break
 		}
 	}
+	if how == "" {
+		log.Warn("matching2 join: room id not found")
+		return wire.Reply(st.sess.Key, f.Cmd, errNoSuchRoom, f.ReqID)
+	}
 	if pick.Network != "np" {
 		// A PS3 cannot reach a Wii U host until the relay terminates both transports: answer, log and count it.
 		n := a.CrossJoinsRefused.Add(1)
 		log.Warn("cross-play join not yet supported (relay pending)", "session", pick.ID, "network", pick.Network, "by", how, "refused_since_start", n)
 		return wire.Reply(st.sess.Key, f.Cmd, errRoomFull, f.ReqID)
+	}
+	// Read joiner NAT type (el[0x13], validated 1..3) and network addresses BEFORE joining the room.
+	selfNet := extractPeerNet(el, st.remoteAddr())
+	a.recordPeerNet(st.sess.Account, selfNet)
+	selfNet = mergePeerNet(selfNet, a.lookupPeerNet(st.sess.Account))
+	if !a.roomNATCompatible(ctx, st.sess.Account, selfNet, pick, true) {
+		log.Warn("matching2 join refused: incompatible NAT", "session", pick.ID, "nat", selfNet.nat)
+		return wire.Reply(st.sess.Key, f.Cmd, errNATMismatch, f.ReqID)
 	}
 	bin, _ := f.MemberAttr()
 	j, err := a.Rooms.JoinRoom(ctx, pick.ID, st.sess.Account, bin)
@@ -700,18 +839,21 @@ func (a *Agent) joinRoom(ctx context.Context, log *slog.Logger, t Title, st *con
 		if pick.Bridge != "" {
 			a.recordJoin(st, f, pick, RoomMember{}, nil, 0, err.Error())
 		}
-		return nil
+		return wire.Reply(st.sess.Key, f.Cmd, coreErrCode(err), f.ReqID)
 	}
-	st.room = j.ID
-	st.setPushRoom(j.ID)
-	a.keepAlive(st)
-	addr, nat := a.publishEndpoint(ctx, log, j.ID, st.sess.Account, f)
-	tok, err := a.newRoomKey(ctx, j.ID, st.sess)
+	tok, rawKey, err := a.newRoomKey(ctx, j.ID, st.sess)
 	if err != nil {
 		log.Error("matching2 room key", "err", err)
-		return nil
+		if lerr := a.Rooms.LeaveRoom(ctx, j.ID, st.sess.Account); lerr != nil {
+			log.Warn("matching2 join rollback leave failed", "session", j.ID, "err", lerr)
+		}
+		return wire.Reply(st.sess.Key, f.Cmd, errInternal, f.ReqID)
 	}
-	log.Info("matching2 room joined", "session", j.ID, "by", how, "member", j.MemberNo, "endpoint", len(addr) == 4, "member_bin", len(bin))
+	st.room = j.ID
+	st.setPushRoom(j.ID, rawKey)
+	a.keepAlive(st)
+	addr, nat := a.publishEndpoint(ctx, log, j.ID, st.sess.Account, st, f)
+	log.Info("matching2 room joined", "session", j.ID, "by", how, "member", j.MemberNo, "endpoint", len(addr) == 4, "nat", nat, "member_bin", len(bin))
 	if pick.Bridge != "" {
 		// a game hosted on another console: the join, its handshake data and the endpoint the console published go to the directory, which
 		// hands them to the transport leg that answers for the host
@@ -722,8 +864,13 @@ func (a *Agent) joinRoom(ctx context.Context, log *slog.Logger, t Title, st *con
 		mi := wire.MemberInfo{No: m.No, Name: st.sess.OnlineID, Country: a.country(ctx, m.Account), Addr: m.Addr, NAT: m.NAT, Owner: m.Owner, Bin: m.Bin}
 		if m.Account != st.sess.Account {
 			mi.Name = a.onlineID(ctx, m.Account)
-		} else if len(addr) == 4 {
-			mi.Addr, mi.NAT = addr, nat
+		} else {
+			if len(addr) == 4 {
+				mi.Addr = addr
+			}
+			if nat != 0 {
+				mi.NAT = nat
+			}
 		}
 		members = append(members, mi)
 	}
@@ -741,33 +888,37 @@ func (a *Agent) joinRoom(ctx context.Context, log *slog.Logger, t Title, st *con
 	return wire.Reply(st.sess.Key, f.Cmd, 0, f.ReqID, els...)
 }
 
-// publishEndpoint reads the console's own address from a 0x3200/0x3201 request (0x6e, 4 bytes = its public IPv4; 0x13 = NAT type,
-// inferred) and publishes it in the core as the member's "udp" endpoint.
-func (a *Agent) publishEndpoint(ctx context.Context, log *slog.Logger, room, account string, f *wire.Frame) ([]byte, byte) {
+// publishEndpoint reads the console's own address (0x6e, 4 bytes) and validated NAT type (0x13, 1..3) from a 0x3200/0x3201 request
+// and publishes them in the core as the member's "udp" endpoint without dropping NAT when 0x6e is absent.
+func (a *Agent) publishEndpoint(ctx context.Context, log *slog.Logger, room, account string, st *conn, f *wire.Frame) ([]byte, byte) {
 	el := f.Elements()
+	nat := parseNATType(el)
 	addr := el[0x6e]
 	if len(addr) != 4 {
-		return nil, 0
+		addr = nil
 	}
-	var nat byte
-	if v := el[0x13]; len(v) == 1 {
-		nat = v[0]
-	}
-	if err := a.Rooms.SetEndpoints(ctx, room, account, addr, nat); err != nil {
-		log.Warn("matching2 endpoint", "err", err)
+	a.recordPeerNet(account, extractPeerNet(el, st.remoteAddr()))
+	if len(addr) == 4 || nat != 0 {
+		if err := a.Rooms.SetEndpoints(ctx, room, account, addr, nat); err != nil {
+			log.Warn("matching2 endpoint", "err", err)
+		}
 	}
 	return addr, nat
 }
 
-// newRoomKey makes and stores the member's room key and returns the reply token that carries it (see wire.RoomKeyToken).
-func (a *Agent) newRoomKey(ctx context.Context, room string, sess *Session) ([]byte, error) {
+// newRoomKey makes and stores the member's room key and returns the reply token and raw key (see wire.RoomKeyToken).
+func (a *Agent) newRoomKey(ctx context.Context, room string, sess *Session) ([]byte, []byte, error) {
 	key := rnd(16)
 	if a.Store != nil {
 		if err := a.Store.PutRoomKey(ctx, room, sess.Account, key); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return wire.RoomKeyToken(sess.Key, key)
+	tok, err := wire.RoomKeyToken(sess.Key, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tok, key, nil
 }
 
 // latestRoom is the room an account most recently created or joined through this agent (a room request on a fresh connection).
@@ -824,9 +975,21 @@ func (a *Agent) roomRequest(ctx context.Context, log *slog.Logger, st *conn, f *
 	switch f.Cmd {
 	case 0x3202:
 		if a.Rooms != nil && st.room != "" {
-			a.Rooms.LeaveRoom(ctx, st.room, st.sess.Account)
-			log.Info("matching2 room left", "session", st.room, "room_key", st.roomKey != nil)
+			room := st.room
+			if err := a.Rooms.LeaveRoom(ctx, room, st.sess.Account); err != nil {
+				log.Warn("matching2 leave room refused", "session", room, "err", err)
+				return wire.Reply(key, f.Cmd, coreErrCode(err), f.ReqID)
+			}
+			if a.Store != nil {
+				if err := a.Store.DeleteRoomKey(ctx, room, st.sess.Account); err != nil {
+					log.Warn("matching2 delete room key", "session", room, "err", err)
+				}
+			}
+			log.Info("matching2 room left", "session", room, "room_key", st.roomKey != nil)
 			st.room = ""
+			st.roomKey = nil
+			st.setPushRoom("", nil)
+			a.clearAccountPushRoom(st.sess.Account, room)
 		}
 		return wire.Reply(key, f.Cmd, 0, f.ReqID)
 	case wire.CmdSendRoomChatMessage, wire.CmdSendRoomMessage:
@@ -873,13 +1036,23 @@ func (a *Agent) roomMessage(ctx context.Context, log *slog.Logger, st *conn, f *
 			senderNo = wire.MemberID(m.No)
 		}
 	}
+	if senderNo == 0 {
+		log.Warn("matching2 room message: sender not a member")
+		return wire.Reply(key, f.Cmd, errForbidden, f.ReqID)
+	}
 	delivered := 0
 	for _, m := range members {
 		if m.Account == st.sess.Account {
 			continue
 		}
-		mkey, err := a.Store.GetRoomKey(ctx, st.room, m.Account)
-		if err != nil || mkey == nil {
+		var mkey []byte
+		if a.Store != nil {
+			mkey, err = a.Store.GetRoomKey(ctx, st.room, m.Account)
+			if err != nil {
+				continue
+			}
+		}
+		if mkey == nil {
 			continue
 		}
 		elems := [][]byte{wire.TLV(0x16, 4, binary.BigEndian.AppendUint16(nil, senderNo))}
@@ -897,7 +1070,7 @@ func (a *Agent) roomMessage(ctx context.Context, log *slog.Logger, st *conn, f *
 		if chat {
 			elems = append(elems, wire.TLV(0x75, 3, []byte{1}))
 		}
-		if a.sendToAccount(m.Account, wire.Event(mkey, eventCode, senderNo, elems...)) {
+		if a.sendToRoomMember(m.Account, st.room, wire.Event(mkey, eventCode, senderNo, elems...)) {
 			delivered++
 		}
 	}
@@ -946,8 +1119,16 @@ func (a *Agent) watch(st *conn) {
 // (0x3213), UpdatedRoomDataInternal (0x320e) and UpdatedRoomMemberDataInternal (0x320d). Every connection of the account watches, but only
 // the room's own connection sends (conn.pushRoom): the firmware drops the event anywhere else.
 func (a *Agent) pushEvent(ctx context.Context, st *conn, account, online string, ev RoomEvent) {
-	if ev.Subject == account || !st.carries(ev.Session) {
+	if !st.carries(ev.Session) {
 		return
+	}
+	if ev.Subject == account {
+		// Deliver involuntary leaves (kicked / reaped / erased) and session_ended to the affected member itself
+		// so kicked/reaped consoles receive EventMemberLeft (CauseKickout / CauseMemberDisappeared) or RoomDestroyed.
+		isInvoluntaryLeave := (ev.Type == "member_left" || ev.Type == "session_ended") && ev.Text != "" && ev.Text != "leave"
+		if !isInvoluntaryLeave {
+			return
+		}
 	}
 	switch ev.Type {
 	case "member_joined":

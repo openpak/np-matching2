@@ -11,7 +11,12 @@ import (
 
 // Store keeps the agent's protocol state: login sessions (the MAC key a console was handed) and the per-member room keys
 // (the MAC key of a member's room requests and events). Rooms themselves live in the matchmaking core.
-type Store struct{ DB *pgxpool.Pool }
+type Store struct {
+	DB              *pgxpool.Pool
+	putRoomKeyFn    func(ctx context.Context, room, account string, key []byte) error
+	getRoomKeyFn    func(ctx context.Context, room, account string) ([]byte, error)
+	deleteRoomKeyFn func(ctx context.Context, room, account string) error
+}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS m2_sessions (
@@ -110,6 +115,9 @@ type RoomKey struct {
 
 // PutRoomKey stores (or replaces) a member's room key.
 func (s *Store) PutRoomKey(ctx context.Context, room, account string, key []byte) error {
+	if s.putRoomKeyFn != nil {
+		return s.putRoomKeyFn(ctx, room, account, key)
+	}
 	_, err := s.DB.Exec(ctx, `INSERT INTO m2_room_keys (room,account,key,created) VALUES ($1,$2,$3,$4)
 ON CONFLICT (room,account) DO UPDATE SET key=EXCLUDED.key, created=EXCLUDED.created`, room, account, key, time.Now().UTC())
 	return err
@@ -117,12 +125,24 @@ ON CONFLICT (room,account) DO UPDATE SET key=EXCLUDED.key, created=EXCLUDED.crea
 
 // GetRoomKey returns a member's room key, or nil.
 func (s *Store) GetRoomKey(ctx context.Context, room, account string) ([]byte, error) {
+	if s.getRoomKeyFn != nil {
+		return s.getRoomKeyFn(ctx, room, account)
+	}
 	var k []byte
 	err := s.DB.QueryRow(ctx, `SELECT key FROM m2_room_keys WHERE room=$1 AND account=$2`, room, account).Scan(&k)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	return k, err
+}
+
+// DeleteRoomKey revokes a member's room key when they leave or are kicked from a room.
+func (s *Store) DeleteRoomKey(ctx context.Context, room, account string) error {
+	if s.deleteRoomKeyFn != nil {
+		return s.deleteRoomKeyFn(ctx, room, account)
+	}
+	_, err := s.DB.Exec(ctx, `DELETE FROM m2_room_keys WHERE room=$1 AND account=$2`, room, account)
+	return err
 }
 
 // RecentRoomKeys lists the room keys of the last day, newest first: a room request on a fresh connection names nobody, so the

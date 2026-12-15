@@ -146,14 +146,15 @@ func (m *MatchmakingCore) Heartbeat(ctx context.Context, account string) {
 
 // RoomInfo is one search result. Owner is the owner's core account id; the agent resolves its name at read time.
 type RoomInfo struct {
-	ID      string
-	RoomID  uint64
-	Owner   string
-	Network string // the network the room was created from ("np", "wiiu", ...)
-	Max     uint32
-	Members uint32
-	Attrs   wire.RoomAttrs // the attributes the host set
-	Bridge  string         // the session directory's game id when this is a bridged room (a game hosted on another console), else ""
+	ID         string
+	RoomID     uint64
+	Owner      string
+	Network    string // the network the room was created from ("np", "wiiu", ...)
+	Max        uint32
+	Members    uint32
+	MemberList []RoomMember   // optional member summaries (NAT types) returned by SearchSessions
+	Attrs      wire.RoomAttrs // the attributes the host set
+	Bridge     string         // the session directory's game id when this is a bridged room (a game hosted on another console), else ""
 }
 
 // SearchRooms lists open rooms of the title in the searcher's compatibility group (forced by the caller: a PS3 only sees old-gen-1.2.4
@@ -182,6 +183,9 @@ func (m *MatchmakingCore) SearchRooms(ctx context.Context, title, compat string,
 			case bridgeAttr:
 				ri.Bridge = a.GetStringValue()
 			}
+		}
+		for _, mm := range x.GetMembers() {
+			ri.MemberList = append(ri.MemberList, memberOf(mm))
 		}
 		out = append(out, ri)
 	}
@@ -212,11 +216,17 @@ type RoomMember struct {
 func memberOf(mm *pb.Member) RoomMember {
 	r := RoomMember{No: mm.GetMemberNo(), Account: mm.GetAccountId(), Owner: mm.GetIsOwner(), Bin: mm.GetData()}
 	for _, e := range mm.GetEndpoints() {
-		if e.GetKind() != "udp" {
+		if e.GetKind() != "udp" && e.GetKind() != "" {
 			continue
 		}
+		if nt := e.GetNatType(); r.NAT == 0 && nt >= 1 && nt <= 3 {
+			r.NAT = byte(nt)
+		}
 		if ip := net.ParseIP(e.GetHost()).To4(); ip != nil {
-			r.Addr, r.NAT = []byte(ip), byte(e.GetNatType())
+			r.Addr = []byte(ip)
+			if nt := e.GetNatType(); nt >= 1 && nt <= 3 {
+				r.NAT = byte(nt)
+			}
 			break
 		}
 	}
@@ -230,11 +240,18 @@ const SignalPort = 3658
 // SetEndpoints publishes a member's public address (the 4 bytes of its 0x6e member attr) and NAT type in the core: kind "udp",
 // port SignalPort. This is the shared contract with the cross-network relay (prds#145).
 func (m *MatchmakingCore) SetEndpoints(ctx context.Context, session, account string, addr []byte, nat byte) error {
-	if len(addr) != 4 {
+	if nat < 1 || nat > 3 {
+		nat = 0
+	}
+	if len(addr) != 4 && nat == 0 {
 		return nil
 	}
-	_, err := m.C.SetEndpoints(m.ctx(ctx), &pb.SetEndpointsRequest{SessionId: session, AccountId: account,
-		Endpoints: []*pb.Endpoint{{Kind: "udp", Host: net.IP(addr).String(), Port: SignalPort, NatType: uint32(nat)}}})
+	ep := &pb.Endpoint{Kind: "udp", NatType: uint32(nat)}
+	if len(addr) == 4 {
+		ep.Host = net.IP(addr).String()
+		ep.Port = SignalPort
+	}
+	_, err := m.C.SetEndpoints(m.ctx(ctx), &pb.SetEndpointsRequest{SessionId: session, AccountId: account, Endpoints: []*pb.Endpoint{ep}})
 	return err
 }
 

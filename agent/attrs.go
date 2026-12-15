@@ -65,24 +65,28 @@ func (a *Agent) roomOf(ctx context.Context, st *conn) string {
 	return st.room
 }
 
-// storeAttrs merges the attributes a 0x1202 request carries into the room (the external bins and ints of CreateJoinRoom).
-func (a *Agent) storeAttrs(ctx context.Context, log *slog.Logger, st *conn, f *wire.Frame) {
+// storeAttrs merges the attributes a 0x1202/0x1207 request carries into the room (the external bins and ints).
+func (a *Agent) storeAttrs(ctx context.Context, log *slog.Logger, st *conn, f *wire.Frame) error {
 	attrs := f.RoomAttrs()
 	if attrs.Empty() {
-		return
+		return nil
 	}
 	if err := a.Rooms.SetRoomAttrs(ctx, st.room, st.sess.Account, attrs); err != nil {
 		log.Warn("matching2 room attrs refused", "err", err)
-		return
+		return err
 	}
 	log.Info("matching2 room attrs stored", "cmd", f.Cmd, "bins", binSizes(attrs), "ints", attrs.Int)
+	return nil
 }
 
 // setExternal answers SetRoomDataExternal (0x1207): the external bins and searchable ints, merged into the room. The reply has no element.
 func (a *Agent) setExternal(ctx context.Context, log *slog.Logger, st *conn, f *wire.Frame) []byte {
 	a.seen(log, f)
-	if a.Rooms != nil && a.roomOf(ctx, st) != "" {
-		a.storeAttrs(ctx, log, st, f)
+	if a.Rooms == nil || a.roomOf(ctx, st) == "" {
+		return wire.Reply(st.sess.Key, f.Cmd, errNoSuchRoom, f.ReqID)
+	}
+	if err := a.storeAttrs(ctx, log, st, f); err != nil {
+		return wire.Reply(st.sess.Key, f.Cmd, coreErrCode(err), f.ReqID)
 	}
 	return wire.Reply(st.sess.Key, f.Cmd, 0, f.ReqID)
 }
@@ -183,10 +187,14 @@ func requestedMember(f *wire.Frame) (uint16, bool) {
 // agent pushes the update event). The reply is the required 0x70.
 func (a *Agent) setRoomInternal(ctx context.Context, log *slog.Logger, st *conn, f *wire.Frame, key []byte) []byte {
 	a.seen(log, f)
+	if a.Rooms == nil || st.room == "" {
+		return wire.Reply(key, f.Cmd, errNoSuchRoom, f.ReqID)
+	}
 	attrs := f.RoomAttrs()
-	if a.Rooms != nil && st.room != "" && !attrs.Empty() {
+	if !attrs.Empty() {
 		if err := a.Rooms.SetRoomAttrs(ctx, st.room, st.sess.Account, attrs); err != nil {
 			log.Warn("matching2 room data internal refused", "err", err)
+			return wire.Reply(key, f.Cmd, coreErrCode(err), f.ReqID)
 		}
 	}
 	log.Info("matching2 room data internal set", "bins", binSizes(attrs))
@@ -197,19 +205,19 @@ func (a *Agent) setRoomInternal(ctx context.Context, log *slog.Logger, st *conn,
 func (a *Agent) setMemberData(ctx context.Context, log *slog.Logger, st *conn, f *wire.Frame, key []byte) []byte {
 	a.seen(log, f)
 	if a.Rooms == nil || st.room == "" {
-		return nil
+		return wire.Reply(key, f.Cmd, errNoSuchRoom, f.ReqID)
 	}
 	target := st.sess.Account
 	if id, ok := requestedMember(f); ok {
 		j, err := a.Rooms.GetRoom(ctx, st.room, st.sess.Account)
 		if err != nil {
 			log.Warn("matching2 member data: room", "err", err)
-			return nil
+			return wire.Reply(key, f.Cmd, coreErrCode(err), f.ReqID)
 		}
 		m, ok := memberAccount(j, id)
 		if !ok {
 			log.Warn("matching2 member data: no such member", "id", id)
-			return nil
+			return wire.Reply(key, f.Cmd, errNoSuchMember, f.ReqID)
 		}
 		target = m.Account
 	}
@@ -217,6 +225,7 @@ func (a *Agent) setMemberData(ctx context.Context, log *slog.Logger, st *conn, f
 	if ok {
 		if err := a.Rooms.SetMemberBin(ctx, st.room, st.sess.Account, target, bin); err != nil {
 			log.Warn("matching2 member data refused", "err", err)
+			return wire.Reply(key, f.Cmd, coreErrCode(err), f.ReqID)
 		}
 	}
 	log.Info("matching2 member data set", "self", target == st.sess.Account, "has_bin", ok, "bin", len(bin))
@@ -236,6 +245,11 @@ func (a *Agent) getMemberData(ctx context.Context, log *slog.Logger, st *conn, f
 		log.Warn("matching2 member data read: room", "err", err)
 		return nil
 	}
+	caller, isMember := memberByAccount(j, st.sess.Account)
+	if !isMember || caller.No == 0 {
+		log.Warn("matching2 member data read: caller not a member")
+		return wire.Reply(key, f.Cmd, errForbidden, f.ReqID)
+	}
 	m, ok := memberAccount(j, id)
 	if !ok {
 		log.Warn("matching2 member data read: no such member", "id", id)
@@ -251,23 +265,28 @@ func (a *Agent) kickout(ctx context.Context, log *slog.Logger, st *conn, f *wire
 	a.seen(log, f)
 	id, ok := requestedMember(f)
 	if !ok || a.Rooms == nil || st.room == "" {
-		return nil
+		return wire.Reply(key, f.Cmd, errBadRequest, f.ReqID)
 	}
 	j, err := a.Rooms.GetRoom(ctx, st.room, st.sess.Account)
 	if err != nil {
 		log.Warn("matching2 kickout: room", "err", err)
-		return nil
+		return wire.Reply(key, f.Cmd, coreErrCode(err), f.ReqID)
 	}
 	m, ok := memberAccount(j, id)
 	if !ok {
 		log.Warn("matching2 kickout: no such member", "id", id)
-		return nil
+		return wire.Reply(key, f.Cmd, errNoSuchMember, f.ReqID)
 	}
 	if err := a.Rooms.KickMember(ctx, st.room, st.sess.Account, m.Account); err != nil {
 		log.Warn("matching2 kickout refused", "err", err)
-	} else {
-		log.Info("matching2 member kicked", "member", m.No)
+		return wire.Reply(key, f.Cmd, coreErrCode(err), f.ReqID)
 	}
+	if a.Store != nil {
+		if err := a.Store.DeleteRoomKey(ctx, st.room, m.Account); err != nil {
+			log.Warn("matching2 kickout delete room key", "session", st.room, "member", m.No, "err", err)
+		}
+	}
+	log.Info("matching2 member kicked", "member", m.No)
 	return wire.Reply(key, f.Cmd, 0, f.ReqID)
 }
 
