@@ -123,11 +123,15 @@ func run() error {
 		}
 		other = o
 	}
+	ctr, err := front.CTR(os.Getenv("NP_CTR_CERT"), os.Getenv("NP_CTR_KEY"), os.Getenv("NP_CTR_TARGET"))
+	if err != nil {
+		return fmt.Errorf("3DS TLS configuration: %w", err)
+	}
 	tl, err := net.Listen("tcp", nphttp.Env("NP_TLS_ADDR", ":8443"))
 	if err != nil {
 		return err
 	}
-	go front.Serve(tl, front.Handlers{Legacy: legacy, Other: other, Log: log, AgentHost: ca.Fallback})
+	go front.Serve(tl, front.Handlers{CTR: ctr, Legacy: legacy, Other: other, Log: log, AgentHost: ca.Fallback})
 
 	mux := http.NewServeMux()
 	a.Register(mux)

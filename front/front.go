@@ -1,7 +1,5 @@
-// Package front is the one listener behind Traefik's no-SNI router. The PS3 firmware's Matching2 TLS hello has
-// no SNI (80 bytes, 16 suites, no extensions) and cannot be routed by name, and Diablo II Resurrected's game
-// server hello has no SNI either. The front reads the first TLS record, tells the two apart by whether the
-// hello carries extensions, and hands each its own handling; nothing is decided from anything but the hello.
+// Package front dispatches the shared TLS listener to PS3 Matching2,
+// optional Nintendo 3DS account handling and the existing game fallback.
 package front
 
 import (
@@ -167,8 +165,9 @@ func (p *replay) Read(b []byte) (int, error) { return p.r.Read(b) }
 // host (NP_MATCHING_HOST) is an IP literal for real consoles; the headless testclient relies on this.
 const AgentName = "matching.np.community.playstation.net"
 
-// Handlers are the two destinations.
+// Handlers selects a destination from the first TLS record.
 type Handlers struct {
+	CTR    func(net.Conn) // optional Nintendo 3DS handler
 	Legacy func(net.Conn) // the Matching2 agent's TLS side
 	Other  func(net.Conn) // the previous no-SNI behaviour
 	Log    *slog.Logger
@@ -194,7 +193,8 @@ func (h Handlers) handle(c net.Conn) {
 		return
 	}
 	k := Classify(rec)
-	if sni := SNI(rec); sni != "" && (sni == h.AgentHost || sni == AgentName) {
+	sni := SNI(rec)
+	if sni != "" && (sni == h.AgentHost || sni == AgentName) {
 		k = Legacy
 	}
 	if h.Log != nil {
@@ -206,6 +206,11 @@ func (h Handlers) handle(c net.Conn) {
 	}
 	if k == Legacy && h.Legacy != nil {
 		h.Legacy(pc)
+		return
+	}
+	// Use ClientHello.client_version, not the TLS record compatibility version.
+	if h.CTR != nil && k == Other && sni == "" && len(rec) >= 11 && rec[5] == 1 && binary.BigEndian.Uint16(rec[9:11]) == tls.VersionTLS11 {
+		h.CTR(pc)
 		return
 	}
 	h.Other(pc)
