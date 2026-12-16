@@ -27,7 +27,7 @@ func TestCTRProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go Serve(ln, Handlers{CTR: ctrHandler(cert, backend.Listener.Addr().String()), Other: func(c net.Conn) { c.Close() }})
+	go Serve(ln, Handlers{CTR: ctrHandler(cert, backend.Listener.Addr().String(), ""), Other: func(c net.Conn) { c.Close() }})
 	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS11, MaxVersion: tls.VersionTLS11, CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA}}}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
@@ -64,10 +64,10 @@ func TestCTRProxy(t *testing.T) {
 }
 
 func TestCTRDispatch(t *testing.T) {
-	if f, err := CTR("", "", ""); err != nil || f != nil {
+	if f, err := CTR("", "", "", ""); err != nil || f != nil {
 		t.Fatal("must default off")
 	}
-	if _, err := CTR("", "", "localhost:80"); err == nil {
+	if _, err := CTR("", "", "localhost:80", ""); err == nil {
 		t.Fatal("partial configuration accepted")
 	}
 	for _, tc := range []struct {
@@ -107,6 +107,46 @@ func TestCTRDispatch(t *testing.T) {
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("dispatch stalled")
+		}
+	}
+}
+
+func TestCTRShopIsolation(t *testing.T) {
+	account := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(202) })
+	shop := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("account credentials forwarded")
+		}
+		w.WriteHeader(204)
+	})
+	for _, test := range []struct {
+		host, method, path string
+		status             int
+	}{
+		{"ecs.c.shop.openpak.org", "POST", "/ecs/services/ECommerceSOAP", 204},
+		{"ecs.c.shop.nintendowifi.net", "POST", "/ecs/services/ECommerceSOAP", 204},
+		{"ccs.c.shop.openpak.org", "GET", "/ccs/download/0004000000000000/tmd.1", 204},
+		{"ccs.c.shop.openpak.org", "GET", "/ccs/download/0004000000000000/content", 404},
+		{"ecs.c.shop.openpak.org", "POST", "/v1/api/people", 404},
+		{"account.openpak.org", "POST", "/ecs/services/ECommerceSOAP", 404},
+		{"account.openpak.org", "GET", "/v1/api/admin/time", 202},
+		{"ninja.wup.shop.openpak.org", "GET", "/ninja", 421},
+	} {
+		r := httptest.NewRequest(test.method, test.path, nil)
+		r.Host = test.host
+		r.Header.Set("Authorization", "synthetic")
+		r.Header.Set("Cookie", "test=1")
+		w := httptest.NewRecorder()
+		ctrRoutes(account, shop).ServeHTTP(w, r)
+		if w.Code != test.status {
+			t.Errorf("%+v got %d", test, w.Code)
+		}
+		if test.status == 204 {
+			disabled := httptest.NewRecorder()
+			ctrRoutes(account, nil).ServeHTTP(disabled, r)
+			if disabled.Code != 421 {
+				t.Error("shop should default off")
+			}
 		}
 	}
 }

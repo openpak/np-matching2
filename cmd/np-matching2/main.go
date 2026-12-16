@@ -123,7 +123,7 @@ func run() error {
 		}
 		other = o
 	}
-	ctr, err := front.CTR(os.Getenv("NP_CTR_CERT"), os.Getenv("NP_CTR_KEY"), os.Getenv("NP_CTR_TARGET"))
+	ctr, err := front.CTR(os.Getenv("NP_CTR_CERT"), os.Getenv("NP_CTR_KEY"), os.Getenv("NP_CTR_TARGET"), os.Getenv("NP_CTR_SHOP_TARGET"))
 	if err != nil {
 		return fmt.Errorf("3DS TLS configuration: %w", err)
 	}

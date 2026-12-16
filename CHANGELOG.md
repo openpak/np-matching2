@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.34 — 2026-12-16
+
+- Route supported 3DS ECS and CCS metadata requests to a separate optional SOAP backend.
+
 ## v0.2.33 — 2026-12-15
 
 - Add optional host and path checks for 3DS account requests over TLS 1.1 without SNI. Matching2 retains priority and the TLS 1.2 game fallback stays separate.
